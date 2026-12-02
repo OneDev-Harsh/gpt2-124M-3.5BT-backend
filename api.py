@@ -22,9 +22,6 @@ from fastapi.responses import StreamingResponse
 from huggingface_hub import hf_hub_download
 from pydantic import BaseModel, Field
 
-# -----------------------------------------------------------------------------
-# 1. Pure-NumPy GPT-2 Model & PyTorch Zip Checkpoint Loader
-
 
 @dataclass
 class GPTConfig:
@@ -69,7 +66,7 @@ def _decode_bfloat16_to_float32(arr: np.ndarray) -> np.ndarray:
 
 
 def load_pt_checkpoint(path: str) -> tuple[GPTConfig, dict[str, np.ndarray]]:
-    """Safely read tensors from a PyTorch zip checkpoint without importing torch."""
+    # pytorch .pt files are just zip archives (data.pkl + raw tensor blobs)
     with zipfile.ZipFile(path, "r") as zf:
         names = zf.namelist()
         if not names:
@@ -77,6 +74,7 @@ def load_pt_checkpoint(path: str) -> tuple[GPTConfig, dict[str, np.ndarray]]:
         prefix = f"{names[0].split('/', 1)[0]}/" if "/" in names[0] else ""
         pkl_bytes = zf.read(f"{prefix}data.pkl")
 
+        # only allow tensor rebuild globals (same safety as weights_only=True)
         class _SafeUnpickler(pickle.Unpickler):
             def find_class(self, module, name):
                 if module == "collections" and name == "OrderedDict":
@@ -105,7 +103,7 @@ def load_pt_checkpoint(path: str) -> tuple[GPTConfig, dict[str, np.ndarray]]:
         storages: dict[str, np.ndarray] = {}
         state_dict: dict[str, np.ndarray] = {}
         for name, spec in raw["model"].items():
-            # lm_head.weight is tied to transformer.wte.weight
+            # skip tied lm_head so we don't duplicate a 50304x768 tensor
             if name == "lm_head.weight" and "transformer.wte.weight" in raw["model"]:
                 continue
             storage, offset, size, stride = spec
@@ -149,8 +147,6 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
 
 
 class GPT:
-    """GPT-2 124M forward pass in NumPy with KV-cache decoding."""
-
     def __init__(self, config: GPTConfig, state_dict: dict[str, np.ndarray]):
         self.config = config
         self.head_dim = config.n_embd // config.n_head
@@ -160,8 +156,10 @@ class GPT:
             return state_dict.pop(key).astype(np.float32, copy=False)
 
         def pop_f32_t(key: str) -> np.ndarray:
+            # transpose once here so matmuls stay contiguous for blas
             return np.ascontiguousarray(pop_f32(key).T)
 
+        # keep wte in fp16 (~77mb) and cast looked-up rows on the fly
         wte_raw = state_dict.pop("transformer.wte.weight")
         self.wte_f16 = np.ascontiguousarray(wte_raw.astype(np.float16, copy=False))
         self.lm_head_w_t = np.ascontiguousarray(
@@ -222,6 +220,7 @@ class GPT:
             next_cache.append((k, v))
 
             att = (q @ k.transpose(0, 2, 1)) * self.attn_scale
+            # prefill needs causal masking; single token steps just attend to cache
             if seq_len > 1:
                 total_len = k.shape[1]
                 mask = np.triu(
@@ -237,13 +236,11 @@ class GPT:
             mlp_h = _gelu_tanh(h2 @ blk["c_fc_w_t"] + blk["c_fc_b"])
             x = x + (mlp_h @ blk["c_mlp_proj_w_t"] + blk["c_mlp_proj_b"])
 
+        # only need logits for the last token
         x_last = _layer_norm(x[-1:], self.ln_f_w, self.ln_f_b)
         logits = (x_last @ self.lm_head_w_t)[0]
         return logits, next_cache
 
-
-# -----------------------------------------------------------------------------
-# 2. Startup Weight Loader & Public Rate Limiter
 
 DEVICE = "cpu"
 MODEL_PATH = os.getenv("MODEL_PATH", "")
@@ -259,6 +256,7 @@ _rng = np.random.default_rng()
 
 
 def check_rate_limit(request: Request):
+    # vercel/proxies pass real client ip first in x-forwarded-for
     forwarded = request.headers.get("x-forwarded-for")
     client_ip = (
         forwarded.split(",")[0].strip()
@@ -304,9 +302,6 @@ app.add_middleware(
 )
 
 
-# -----------------------------------------------------------------------------
-# 3. Request Schemas & Generation Helpers
-
 class ChatTurn(BaseModel):
     user: str = Field(..., min_length=1, max_length=2000)
     assistant: str = Field(..., min_length=1, max_length=2000)
@@ -343,6 +338,7 @@ def _require_model() -> tuple[GPT, tiktoken.Encoding]:
 
 
 def _holdback_len(text: str) -> int:
+    # buffer partial "### user:" suffix so we don't leak stop markers mid-stream
     max_check = min(len(text), len(STOP_MARKER) - 1)
     for size in range(max_check, 0, -1):
         if STOP_MARKER.startswith(text[-size:]):
@@ -358,6 +354,7 @@ def build_chat_tokens(
     max_new_tokens: int,
 ) -> list[int]:
     eot_id = enc._special_tokens["<|endoftext|>"]
+    # encode_ordinary so user input can't spoof special tokens like <|endoftext|>
     user_prefix = enc.encode_ordinary("### User:\n")
     assist_prefix = enc.encode_ordinary("\n\n### Assistant:\n")
     turn_sep = enc.encode_ordinary("\n\n")
@@ -367,6 +364,7 @@ def build_chat_tokens(
     max_cur_len = max(16, max_prompt_budget - len(user_prefix) - len(assist_prefix))
     cur_user_toks = cur_user_toks[:max_cur_len]
 
+    # fill context backwards from newest turn until budget runs out
     kept_turns: list[list[int]] = []
     used = len(user_prefix) + len(cur_user_toks) + len(assist_prefix)
     for turn in reversed(history):
@@ -400,7 +398,8 @@ def _sample_next_token(
     repetition_penalty: float,
 ) -> int:
     logits = logits.astype(np.float32, copy=True)
-    logits[50257:] = -np.inf  # mask padded vocab IDs
+    # mask out 50257..50303 padding slots from the checkpoint
+    logits[50257:] = -np.inf
 
     if repetition_penalty != 1.0 and generated_ids:
         for tid in set(generated_ids[-64:]):
@@ -422,10 +421,12 @@ def _sample_next_token(
         sorted_logits = logits[order]
         cum_probs = np.cumsum(_softmax(sorted_logits, axis=-1))
         remove = cum_probs > top_p
+        # shift by 1 so we always keep at least the top token
         remove[1:] = remove[:-1].copy()
         remove[0] = False
         logits[order[remove]] = -np.inf
 
+    # renorm in fp64 so numpy.choice doesn't complain about float32 rounding
     probs = _softmax(logits, axis=-1).astype(np.float64)
     probs /= probs.sum()
     return int(_rng.choice(len(probs), p=probs))
@@ -442,7 +443,6 @@ def _iter_generated_tokens(
     repetition_penalty: float,
     generated_ids: list[int],
 ):
-    """Yield sampled token IDs up to max_new_tokens or end-of-text under infer_lock."""
     if not prompt_tokens:
         return
 
@@ -453,6 +453,7 @@ def _iter_generated_tokens(
     if allowed_new == 0:
         return
 
+    # one inference at a time per worker so cpu threads don't fight
     with infer_lock:
         logits, kv_cache = model.forward_step(prompt_tokens, start_pos=0)
         cur_pos = len(prompt_tokens)
@@ -517,6 +518,7 @@ def sample_tokens(
 def stream_chat_events(
     model: GPT, enc: tiktoken.Encoding, prompt_tokens: list[int], req: ChatRequest
 ):
+    # incremental decoder avoids splitting multi-byte utf-8 chars across bpe tokens
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     generated_ids: list[int] = []
     pending = ""
@@ -559,9 +561,6 @@ def stream_chat_events(
     done_payload = json.dumps({"done": True, "tokens_generated": len(generated_ids)})
     yield f"data: {done_payload}\n\n"
 
-
-# -----------------------------------------------------------------------------
-# 4. Endpoints
 
 @app.get("/")
 def root():
@@ -628,6 +627,7 @@ def generate(req: GenerateRequest, request: Request):
     check_rate_limit(request)
     model, enc = _require_model()
 
+    # leave at least 16 tokens for generation output
     prompt_tokens = enc.encode_ordinary(req.prompt)[-(model.config.block_size - 16):]
     completion, n_toks = sample_tokens(
         model=model,
