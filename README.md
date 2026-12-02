@@ -1,6 +1,6 @@
 # GPT-2 124M SFT Inference Backend
 
-Public, keyless FastAPI inference backend for a custom-trained **GPT-2 124M** language model (pretrained on 3.5B tokens + supervised fine-tuned on chat dialogue), implemented with a **pure-NumPy runtime** and **KV-cache decoding**.
+Public, keyless FastAPI inference backend for a custom-trained **GPT-2 124M** language model (pretrained on 3B tokens + supervised fine-tuned on chat dialogue), implemented with a **pure-NumPy runtime** and **KV-cache decoding**.
 
 ---
 
